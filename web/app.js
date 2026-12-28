@@ -5,12 +5,14 @@
  * 所有业务规则都在服务端，这里不重复实现。
  */
 
+import { dateKey,shift,monday,sessions,calendar } from './agenda.mjs';
+const native=window.chrome?.webview;
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
 const state = {
   session: null,
-  view: 'active',
+  view: 'home', plan:{}, todos:null, library:null,
   courses: [],
   active: [],
   history: { items: [], summary: null },
@@ -84,12 +86,15 @@ function esc(text) {
 /* ------------------------------------------------------------ 登录 */
 
 function showLogin() {
+  if(state.session?.loggedIn){state.session=null;location.reload();return}
+  document.body.classList.remove('inside');
   $('#view-login').hidden = false;
   $('#view-app').hidden = true;
   $('#user-chip').hidden = true;
 }
 
 function showApp() {
+  document.body.classList.add('inside');
   $('#view-login').hidden = true;
   $('#view-app').hidden = false;
   $('#user-chip').hidden = false;
@@ -168,10 +173,7 @@ $('#login-form')?.addEventListener('submit', async (event) => {
 });
 
 $('#btn-logout')?.addEventListener('click', async () => {
-  await api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
-  state.session = null;
-  showLogin();
-  toast('已退出登录');
+  try {await api('/api/logout',{method:'POST',body:{}});location.reload()} catch(e){toast(e.message,true)}
 });
 
 /* ------------------------------------------------------------ 会话 */
@@ -188,7 +190,9 @@ async function loadSession() {
 }
 
 async function bootstrap() {
-  await Promise.allSettled([loadActive(), loadMonitor(), loadSettings(), loadCoursesForFilter()]);
+  showHome();
+  await Promise.allSettled([loadSettings(),loadMonitor(),loadCoursesForFilter(),loadActive(),loadHome()]);
+  showHome();
   if (state.view === 'history') loadHistory();
   if (state.view === 'timetable') loadTimetable();
   if (state.view === 'homework') loadHomework();
@@ -204,6 +208,10 @@ function renderMonitor() {
   pill.textContent = on
     ? `巡检中 · 每 ${Math.round((state.settings?.pollIntervalMs ?? 20000) / 1000)} 秒`
     : '巡检未启动';
+  if(state.monitor.lastError) {pill.textContent='巡检异常 · '+state.monitor.lastError;pill.className='pill warn'}
+  $('#side-monitor').textContent=state.monitor.lastError?'巡检异常':on?'签到巡检中':'巡检已暂停';
+  $('#side-monitor').className=on&&!state.monitor.lastError?'on':'';
+  if(state.view==='home')showHome();
 }
 
 function rollcallTypeBadge(item) {
@@ -220,13 +228,17 @@ function renderActive() {
     ? `${items.length} 个进行中 · 更新于 ${fmtTime(new Date().toISOString())}`
     : `无进行中签到 · 更新于 ${fmtTime(new Date().toISOString())}`;
 
+  const problem=state.activeWarning||state.monitor?.lastError;
+  if(problem) $('#active-meta').textContent=problem+(items.length?' · 仅显示最近结果':'');
   if (!items.length) {
     list.innerHTML = '';
-    empty.hidden = false;
+    empty.hidden = !!problem;
     return;
   }
   empty.hidden = true;
 
+  const draft=document.activeElement;
+  if(list.contains(draft)&&draft.tagName==='INPUT'&&items.some(i=>String(i.id)===draft.form?.dataset.id&&!i.settled))return;
   list.innerHTML = items
     .map((item) => {
       const settled = item.settled || item.attendance === 'signed' || item.attendance === 'leave';
@@ -320,9 +332,13 @@ async function loadActive() {
   if (!state.session?.loggedIn) return;
   try {
     const data = await api('/api/active');
+    state.activeWarning=data.warning||'';
     state.active = data.items ?? [];
+    if(state.view==='home')showHome();
     renderActive();
+    if(state.settings)alertActive(state.active);
   } catch (error) {
+    state.activeWarning='签到查询失败，请重试';renderActive();showHome();
     if (error.message !== '请先登录') toast(`拉取签到失败：${error.message}`, true);
   }
 }
@@ -425,7 +441,8 @@ function renderHistory() {
   $('#history-summary').innerHTML = `
     <span class="pill">共 ${summary.total} 条</span>
     <span class="pill on">已签到 ${summary.signed}</span>
-    <span class="pill warn">出勤率 ${summary.rate ?? 0}%</span>
+    <span class="pill warn">出勤率 ${summary.rate == null?'—':summary.rate+'%'}</span>
+    ${summary.unknown ? `<span class="pill">未知 ${summary.unknown}</span>` : ""}
     ${summary.leave ? `<span class="pill">请假 ${summary.leave}</span>` : ''}
     <span class="pill bad">缺勤 ${summary.absent}</span>
     ${Object.entries(summary.byType ?? {})
@@ -472,8 +489,9 @@ async function loadHistory(force = false) {
   try {
     const query = historyQuery();
     const data = await api(`/api/rollcalls?${query}${force ? '&force=1' : ''}`);
+    if (query!==historyQuery()) return;
     state.history = { items: data.items ?? [], summary: data.summary };
-    $('#history-meta').textContent = `抓取于 ${fmtTime(data.fetchedAt)}`;
+    $('#history-meta').textContent = `更新于 ${fmtTime(data.fetchedAt)}${data.failed?.length? " · 部分课程加载失败":""}`;
     renderHistory();
   } catch (error) {
     list.innerHTML = `<div class="empty"><p>加载失败：${esc(error.message)}</p></div>`;
@@ -488,61 +506,18 @@ $('#btn-history-refresh')?.addEventListener('click', () => loadHistory(true));
 
 /* ------------------------------------------------------------ 课表页 */
 
-function slotLabel(cell) {
-  return cell.slotName || String(cell.slot);
-}
-
-function renderTimetable() {
-  const grid = $('#timetable-grid');
-  const cells = state.timetable?.cells ?? [];
-  if (!cells.length) {
-    grid.innerHTML = '<div class="empty"><p>本学期没有排课信息。</p></div>';
-    return;
-  }
-
-  const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-  const today = new Date().getDay() === 0 ? 7 : new Date().getDay();
-  const slots = [...new Set(cells.map((c) => c.slot))].sort((a, b) => a - b);
-
-  const slotTimes = new Map();
-  for (const c of cells) if (!slotTimes.has(c.slot)) slotTimes.set(c.slot, c);
-
-  let html = '<div class="tt-head"></div>';
-  html += days
-    .map((d, i) => `<div class="tt-head ${i + 1 === today ? 'today' : ''}">${d}</div>`)
-    .join('');
-
-  for (const slot of slots) {
-    const ref = slotTimes.get(slot);
-    const time = ref?.startTime ? `<br><span style="font-size:10px">${ref.startTime.slice(0, 5)}</span>` : '';
-    html += `<div class="tt-slot">${esc(slotLabel(ref ?? { slot, slotName: '' }))}${time}</div>`;
-    for (const day of [1, 2, 3, 4, 5, 6, 7]) {
-      const hits = cells.filter((c) => c.slot === slot && c.dayOfWeek === day);
-      if (!hits.length) {
-        html += '<div class="tt-cell"></div>';
-        continue;
-      }
-      const inner = hits
-        .map(
-          (h) => `<span class="tt-name">${esc(h.courseName)}</span>
-            ${h.classroom ? `<span class="tt-extra">${esc(h.classroom)}</span>` : ''}`,
-        )
-        .join('<hr style="border:0;border-top:1px dashed var(--line);margin:4px 0">');
-      html += `<div class="tt-cell has">${inner}</div>`;
-    }
-  }
-  grid.innerHTML = html;
-}
-
+let week=monday(dateKey()),whole=false,editing;
 async function loadTimetable(force = false) {
   const grid = $('#timetable-grid');
   if (force) grid.innerHTML = '<div class="empty"><p>正在逐门课程抓取课表，约需十几秒…</p></div>';
   try {
     const data = await api(`/api/timetable${force ? '?force=1' : ''}`);
     state.timetable = data;
+    state.plan=await api('/api/plan');state.tableError='';
     $('#timetable-meta').textContent = `${data.cells?.length ?? 0} 个课时格 · 抓取于 ${fmtTime(data.fetchedAt)}`;
-    renderTimetable();
+    renderTimetable();showHome();
   } catch (error) {
+    state.tableError=error.message;showHome();
     grid.innerHTML = `<div class="empty"><p>加载失败：${esc(error.message)}</p></div>`;
   }
 }
@@ -577,9 +552,29 @@ function homeworkCard(item) {
   </article>`;
 }
 
+function safeDescription(root){
+  return [...root.childNodes].map(node=>{
+    if(node.nodeType===3)return esc(node.textContent);
+    if(node.nodeType!==1)return '';
+    const tag=node.localName;
+    const content=safeDescription(node);
+    if(tag==='br')return '<br>';
+    if(['b','strong','p','ol','ul','li','i','em','pre','u','code','sub','sup','tr','table','td','th','thead','tbody','h3','h4'].includes(tag))return '<'+tag+'>'+content+'</'+tag+'>';
+    if(tag==='a'&&/^https?:\/\//i.test(node.getAttribute('href')||''))return '<a target="_blank" rel="noreferrer noopener" href="'+esc(node.href)+'">'+content+'</a>';
+    if(tag==='img'){
+      const src=node.getAttribute('src')||'';
+      if(/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(src)||/^https:\/\/[\w.-]+\.usst\.edu\.cn\//i.test(src))
+        return '<img loading="lazy" src="'+esc(src)+'" alt="'+esc(node.alt||'题图')+'">';
+      return '<span>'+esc(node.alt||'图片请在课程原页查看')+'</span>';
+    }
+    return content;
+  }).join('');
+}
+
 async function loadHomework() {
   try {
     const data = await api('/api/todos');
+    state.todos=data;state.todoError='';showHome();
     $('#homework-meta').textContent = `更新于 ${fmtTime(new Date().toISOString())} · 进行中 ${data.ongoing.length} · 已截止 ${data.overdue.length}`;
     $('#homework-ongoing').innerHTML =
       data.ongoing.map(homeworkCard).join('') || '<div class="empty"><p>没有进行中的作业 🎉</p></div>';
@@ -597,17 +592,18 @@ async function loadHomework() {
         box.innerHTML = '<p class="muted small">加载中…</p>';
         try {
           const detail = await api(`/api/homework?id=${btn.dataset.hw}`);
-          const html = detail.description
-            ? detail.description.replace(/<script[\s\S]*?<\/script>/gi, '')
-            : '<p class="muted">无描述</p>';
-          box.innerHTML = `<div class="hw-body">${html}</div>
-            ${detail.submissions?.length ? `<p class="muted small">已提交 ${detail.submissions.length} 次</p>` : ''}`;
+          const doc=new DOMParser().parseFromString(detail.description||'','text/html');
+          doc.querySelectorAll('script,style,iframe').forEach(n=>n.remove());
+          const html=safeDescription(doc.body)||'无描述';
+          const status=detail.submissions===null?'提交状态未知':detail.submissions?.length?'已提交 '+detail.submissions.length+' 次':'暂无提交记录';
+          box.innerHTML='<div class="hw-body">'+html+'</div><p class="muted small">'+status+' · '+esc(detail.criterion||'')+'</p>';
         } catch (error) {
           box.innerHTML = `<p class="msg error">${esc(error.message)}</p>`;
         }
       });
     });
   } catch (error) {
+    state.todoError=error.message;showHome();
     $('#homework-meta').textContent = `加载失败：${error.message}`;
   }
 }
@@ -644,6 +640,7 @@ async function loadSettings() {
   try {
     const { settings } = await api('/api/settings');
     state.settings = settings;
+    for(const [el,k] of flags)$(el).checked=settings[k]!==false;
     $('#set-auto').checked = Boolean(settings.autoAnswer);
     $('#set-type-number').checked = Boolean(settings.autoTypes?.number);
     $('#set-type-qr').checked = Boolean(settings.autoTypes?.qr);
@@ -674,6 +671,7 @@ $('#settings-form')?.addEventListener('submit', async (event) => {
   const lat = $('#set-lat').value.trim();
   const lng = $('#set-lng').value.trim();
   const payload = {
+    ...Object.fromEntries(flags.map(([el,k])=>[k,$(el).checked])),
     autoAnswer: $('#set-auto').checked,
     autoTypes: {
       number: $('#set-type-number').checked,
@@ -699,14 +697,7 @@ $('#settings-form')?.addEventListener('submit', async (event) => {
     msg.textContent = '已保存';
     toast('设置已保存');
     renderMonitor();
-    // 自动签到的开关变化要让巡检同步启停
-    if (result.settings.autoAnswer && !state.monitor?.running) {
-      await api('/api/monitor', { method: 'POST', body: { action: 'start' } });
-    }
-    if (!result.settings.autoAnswer && state.monitor?.running) {
-      await api('/api/monitor', { method: 'POST', body: { action: 'stop' } });
-    }
-    state.monitor = await api('/api/monitor');
+    await loadMonitor();
     renderMonitor();
   } catch (error) {
     msg.className = 'msg error';
@@ -738,6 +729,7 @@ $('#btn-clear-cache')?.addEventListener('click', async () => {
 $('#btn-scroll-logs')?.addEventListener('click', () => switchTab('logs'));
 
 $('#btn-notify')?.addEventListener('click', async () => {
+  if(native){native.postMessage('test');return;}
   if (typeof Notification === 'undefined') {
     toast('这个浏览器不支持桌面通知', true);
     return;
@@ -752,7 +744,15 @@ async function loadLogs() {
   try {
     const data = await api('/api/logs?limit=300');
     const lines = (data.items ?? [])
-      .map((l) => `${l.time.slice(11, 19)} [${l.level.toUpperCase()}] ${l.scope}: ${l.message}`)
+      .map((l) => {
+        const ts = String(l.ts ?? l.time ?? '');
+        const d = new Date(ts);
+        // 日志落盘用的是 UTC ISO 时间，这里按本地时区显示
+        const time = Number.isNaN(d.getTime())
+          ? ts.slice(11, 19) || '--:--:--'
+          : `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        return `${time} [${String(l.level ?? 'info').toUpperCase()}] ${l.scope ?? 'app'}: ${l.message ?? ''}`;
+      })
       .reverse()
       .join('\n');
     $('#log-output').textContent = lines || '暂无日志';
@@ -770,11 +770,18 @@ $('#btn-logs-clear')?.addEventListener('click', async () => {
 /* ------------------------------------------------------------ 标签页 */
 
 function switchTab(name) {
+  if(!$('.tab[data-tab="'+name+'"]'))return;
   state.view = name;
+  if(name==='active'&&$('#lesson').open)$('#lesson').close();
+  window.scrollTo(0,0);
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
   $$('.panel').forEach((p) => {
     p.hidden = p.dataset.panel !== name;
   });
+  if(name==='home')loadHome();
+  if(name==='active'){renderActive();if(!state.monitor?.running||!state.active.length)loadActive();loadMonitor()}
+  if(name==='library')loadLibrary(true);
+  if(name==='timetable'&&state.timetable)renderTimetable();
   if (name === 'history') loadHistory();
   if (name === 'timetable' && !state.timetable) loadTimetable();
   if (name === 'homework') loadHomework();
@@ -788,11 +795,16 @@ $('#tabs')?.addEventListener('click', (event) => {
 });
 
 $('#btn-refresh')?.addEventListener('click', async () => {
+  if(!state.session?.loggedIn){await loadSession();return}
+  if(state.view==='home')await loadHome(true);
+  if(state.view==='library')await loadLibrary(true);
+  if(state.view==='settings')await loadSettings();
   if (state.view === 'active') await Promise.all([loadActive(), loadMonitor()]);
-  if (state.view === 'history') await loadHistory();
-  if (state.view === 'timetable') await loadTimetable();
+  if (state.view === 'history') await loadHistory(true);
+  if (state.view === 'timetable') await loadTimetable(true);
   if (state.view === 'homework') await loadHomework();
   if (state.view === 'logs') await loadLogs();
+  if(state.view==='active'&&state.activeWarning||state.view==='home'&&(state.todoError||state.tableError||state.activeWarning)||state.view==='timetable'&&state.tableError||state.view==='homework'&&state.todoError)return toast('部分数据未能刷新，请检查网络',true);
   toast('已刷新');
 });
 
@@ -802,7 +814,7 @@ $('#btn-refresh')?.addEventListener('click', async () => {
 const alerted = new Set();
 
 function desktopNotify(title, body) {
-  if (!state.settings?.notify) return;
+  if (native || !state.settings?.notify) return;
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   try {
     new Notification(title, { body, tag: `usst-rollcall-${body}`, renotify: true });
@@ -817,7 +829,7 @@ function alertActive(items) {
     const settled = item.settled || item.attendance === 'signed' || item.attendance === 'leave';
     return !settled && !alerted.has(item.id);
   });
-  if (!fresh.length) return;
+  if (!fresh.length || state.settings?.notify===false || state.settings?.pollEnabled===false) return;
 
   for (const item of fresh) {
     alerted.add(item.id);
@@ -840,15 +852,17 @@ function connectEvents() {
   const dot = $('#conn-dot');
   const source = new EventSource('/events');
   source.addEventListener('open', () => {
-    dot.className = 'dot on';
+    dot.className = 'dot on';$('#conn-status').textContent='本机已连接';
+    if(state.session?.loggedIn){loadSession().catch(()=>{});}
   });
   source.addEventListener('error', () => {
-    dot.className = 'dot off';
+    dot.className = 'dot off';$('#conn-status').textContent='本机重连中';
   });
   source.addEventListener('active', (event) => {
     try {
       const items = JSON.parse(event.data);
-      state.active = items;
+      state.active = items;state.activeWarning='';
+      if(state.view==='home')showHome();
       // 不管当前在哪个 tab 都要判断「是不是来了新签到」，否则错过了就只剩手动刷新
       if (state.view === 'active') renderActive();
       alertActive(items);
@@ -859,7 +873,7 @@ function connectEvents() {
   source.addEventListener('monitor', (event) => {
     try {
       state.monitor = JSON.parse(event.data);
-      renderMonitor();
+      renderMonitor();if(state.view==='active')renderActive();
     } catch {
       /* 忽略 */
     }
@@ -879,10 +893,17 @@ function connectEvents() {
       /* 忽略 */
     }
   });
+  source.addEventListener('library',()=>{if(state.view==='library')loadLibrary();else if(state.view==='home')loadRecent()});
+  source.addEventListener('reminder',e=>{
+    const r=JSON.parse(e.data);toast(r.title+' · '+r.body);
+    if(!native&&window.Notification?.permission==='granted')new Notification(r.title,{body:r.body});
+  });
   source.addEventListener('session', (event) => {
     try {
       const data = JSON.parse(event.data);
       if (!data.loggedIn) showLogin();
+      else if(state.session?.loggedIn&&state.session.username!==data.username)location.reload();
+      else if(!state.session?.loggedIn&&!$('#btn-login').disabled)loadSession();
     } catch {
       /* 忽略 */
     }
@@ -891,10 +912,176 @@ function connectEvents() {
 
 /* ------------------------------------------------------------ 启动 */
 
-(async function main() {
-  connectEvents();
-  await loadSession();
-  setInterval(() => {
-    if (state.view === 'active' && state.session?.loggedIn) loadActive();
-  }, 30000);
-})();
+// Startup below
+const flags=[['#poll-on','pollEnabled'],['#notify-on','notify'],['#hw-on','homeworkNotify'],['#class-on','classNotify']];
+const post=(path,body)=>api(path,{method:'POST',body});
+const emptyLine=text=>'<p class="blank">'+esc(text)+'</p>';
+const color=id=>[214,166,28,262,346,192][Number(id)%6]||218;
+const slots=r=>r.slot===r.last?'第 '+r.slot+' 节':'第 '+r.slot+'–'+r.last+' 节';
+const monthDay=day=>day.slice(5).replace('-','/');
+const dayName=['一','二','三','四','五','六','日'];
+function weekDays(){return dayName.map((_,i)=>shift(week,i))}
+function renderTimetable(){
+  const t=state.timetable;
+  if(!t)return;
+  const days=weekDays();
+  const first=t.semester?.startDate?.slice(0,10)||t.cells.flatMap(c=>c.dates||[]).sort()[0];
+  const nth=first?Math.round((Date.parse(week)-Date.parse(monday(first)))/604800000)+1:0;
+  $('#period').textContent=whole?'全学期总览':(nth>0&&nth<30?'第 '+nth+' 周  ·  ':'')+monthDay(week)+' – '+monthDay(days[6]);
+  $('#whole').textContent=whole?'按周查看':'全学期';
+  $('#timetable-meta').textContent=[t.semester?.name,fmtTime(t.fetchedAt)+' 更新',!t.semester?.startDate&&first?'周次按首课估算':'',t.failed?.length?'部分课程加载失败':''].filter(Boolean).join(' · ');
+  const rows=days.map((day,i)=>whole?sessions({cells:t.cells.map(c=>({...c,dates:[]}))},{rooms:state.plan.rooms},day).map(r=>({...r,undated:false})):sessions(t,state.plan,day));
+  const grid=$('#timetable-grid');
+  const times=[...new Set(rows.flat().map(r=>r.start||String(r.slot).padStart(2,'0')))].sort();
+  grid.innerHTML=rows.map((list,i)=>{
+    const title='<div class="day-title">周'+dayName[i]+(whole?'':'<small>'+monthDay(days[i])+'</small>')+'</div>';
+    const groups=times.map(time=>{
+      const hits=list.map((r,j)=>({r,j})).filter(({r})=>(r.start||String(r.slot).padStart(2,'0'))===time);
+      return '<div class="period">'+hits.map(({r,j})=>'<button class="lesson" style="--h:'+color(r.courseId)+'" data-day="'+i+'" data-row="'+j+'"><b>'+esc(r.courseName)+(r.undated?' *':'')+'</b><span>'+slots(r)+'</span><small>'+r.start+'–'+r.end+'</small><small>'+esc(r.room||'')+'</small>'+(r.changed?'<small>已调整</small>':'')+'</button>').join('')+'</div>';
+    }).join('');
+    return '<div style="grid-row:span '+(times.length+1)+'" class="day '+(!whole&&days[i]===dateKey()?'current':'')+'">'+title+groups+'</div>';
+  }).join('');
+  if(!times.length)grid.innerHTML+='<div class="week-empty">本周暂无排课</div>';
+  grid.querySelectorAll('.lesson').forEach(btn=>btn.onclick=()=>{
+    const r=rows[btn.dataset.day][btn.dataset.row];
+    if(whole){whole=false;week=monday(r.dates?.[0]||dateKey());renderTimetable();toast('已切换到按周查看，请选择具体课次');return}
+    editing=r;
+    $('#lesson-title').textContent=r.courseName;
+    $('#lesson-day').value=r.day;$('#lesson-start').value=r.start;$('#lesson-end').value=r.end;
+    $('#room').value=r.room;$('#all-rooms').checked=false;$('#skip').checked=false;
+    $('#lesson').showModal();
+  });
+  $('#overrides').innerHTML=Object.entries(state.plan.changes||{}).map(([id,r])=>'<p>'+esc(id.slice(0,10)+'  '+r.courseName+' · '+(r.skip?'已停课':r.day+' '+r.start+' '+r.room))+' <button class="btn tiny" data-undo="'+esc(id)+'">恢复原课次</button></p>').join('');
+}
+$('#lesson-form').onsubmit=async e=>{
+  e.preventDefault();
+  const {id,courseId,courseName,slot,last}=editing;
+  const room=$('#room').value.trim(),day=$('#lesson-day').value,start=$('#lesson-start').value,end=$('#lesson-end').value;
+  const all=$('#all-rooms').checked,skip=$('#skip').checked;
+  const onlyRoom=all&&!editing.changed&&!skip&&editing.day===day&&editing.start===start&&editing.end===end;
+  try{
+    state.plan=await post('/api/plan',{id,courseId,room:all?room:undefined,change:onlyRoom?null:{courseId,courseName,slot,last,day,start,end,room:all?'':room,skip}});
+    $('#lesson').close();renderTimetable();showHome();
+  }catch(e){$('#lesson-title').textContent=e.message}
+};
+$('#close-lesson').onclick=()=>$('#lesson').close();
+$('#overrides').onclick=async e=>{
+  const id=e.target.dataset.undo;if(!id)return;
+  state.plan=await post('/api/plan',{id});renderTimetable();showHome();
+};
+for(const [sel,n] of [['#prev',-7],['#next',7],['#now-week',0]]){
+  $(sel).onclick=()=>{week=n?shift(week,n):monday(dateKey());whole=false;renderTimetable()};
+}
+$('#whole').onclick=()=>{whole=!whole;renderTimetable()};
+$('#ics').onclick=()=>{
+  if(!state.timetable)return;
+  const t=state.timetable;
+  const dates=whole?[...new Set([...t.cells.flatMap(c=>c.dates||[]),...Object.values(state.plan.changes||{}).map(c=>c.day)])].filter(Boolean):weekDays();
+  const rows=dates.flatMap(d=>sessions(t,state.plan,d)).filter(r=>(!whole||!r.undated)&&r.start&&r.end);
+  if(!rows.length)return toast('本次没有可导出的课时',true);
+  const a=document.createElement('a');a.download='上理课表-'+(whole?'全学期':week)+'.ics';
+  a.href=URL.createObjectURL(new Blob([calendar(rows)],{type:'text/calendar;charset=utf-8'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+  toast('已生成 '+rows.length+' 个课次'+(whole?'，仅包含有日期的课程':''));
+};
+function fileRow(row){
+  const ext=row.name.split('.').at(-1).toUpperCase();
+  const size=row.size>1048576?(row.size/1048576).toFixed(1)+' MB':Math.ceil(row.size/1024)+' KB';
+  return '<div class="file-row"><span class="file-type" style="--h:'+({PDF:355,PPTX:24,XLSX:165}[ext]||215)+'">'+esc(ext.slice(0,4))+'</span><div><b>'+esc(row.name)+'</b><small>'+esc([row.course,row.category,size,fmtTime(row.saved),row.indexed?'已索引':''].filter(Boolean).join(' · '))+'</small>'+(row.snippet?'<small>'+esc(row.snippet)+'</small>':'')+'</div><button class="btn tiny" data-file="'+esc(row.id)+'">打开</button><button class="btn tiny ghost" data-dir="'+esc(row.id)+'">目录</button></div>';
+}
+function showHome(){
+  if(!state.session?.loggedIn)return;
+  const now=new Date(),today=dateKey(now),time=pad(now.getHours())+':'+pad(now.getMinutes());
+  const lessons=sessions(state.timetable,state.plan,today);
+  const next=lessons.find(r=>r.end>time);
+  const todos=(state.todos?.items||[]).filter(t=>!t.dueAt||Date.parse(t.dueAt)>now);
+  const live=state.active.filter(i=>!i.settled);
+  const issue=state.activeWarning||state.monitor?.lastError;
+  $('#home-date').textContent=now.toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric',weekday:'long'});
+  $('#greeting').textContent=(now.getHours()<6?'夜深了':now.getHours()<12?'上午好':now.getHours()<18?'下午好':'晚上好')+'，'+(state.session.profile?.name||'同学');
+  const line=state.tableError?'课表同步失败，请刷新重试':!state.timetable?'正在同步课表…':next?((next.start<=time?'正在上课  ·  ':'下一节  ·  ')+[next.courseName,next.start,next.room].filter(Boolean).join('  ')):state.timetable.failed?.length?'部分课程尚未同步':lessons.length?'今天的课程已结束':'今天没有排课';
+  $('#home-next').textContent=line;
+  $('#go-active').textContent=issue?'签到同步异常，查看详情　→':live.length?'有 '+live.length+' 项签到待处理　→':'查看课堂签到　→';
+  const metrics=[['今日课程',state.tableError?'—':state.timetable?lessons.length:'…','节','timetable'],['待办事项',state.todoError?'—':state.todos?todos.length:'…','项','homework'],['24 小时内截止',state.todoError?'—':state.todos?todos.filter(t=>Date.parse(t.dueAt)-now<=86400000).length:'…','项','homework'],['归档资料',state.library?.total??'…','份','library']];
+  $('#meters').innerHTML=metrics.map(([name,count,unit,go],i)=>'<button data-go="'+go+'" style="--h:'+color(i)+'">'+$('.tab[data-tab="'+go+'"] svg').outerHTML+'<span>'+name+'</span><b>'+count+'<small> '+unit+'</small></b></button>').join('');
+  $('#today-list').innerHTML=lessons.map(r=>'<div class="agenda" style="--h:'+color(r.courseId)+'"><time>'+r.start+'<small>'+r.end+'</small></time><div><b>'+esc(r.courseName)+'</b><small>'+esc(slots(r)+'  '+r.room)+'</small></div><em>'+(r.end<=time?'已结束':r.start<=time?'上课中':'未开始')+'</em></div>').join('')||emptyLine(line);
+  $('#due-list').innerHTML=todos.slice(0,5).map(t=>'<div class="agenda todo"><div><b>'+esc(t.title)+'</b><small>'+esc(t.courseName)+'</small></div><em class="'+(t.dueAt&&Date.parse(t.dueAt)-now<86400000?'urgent':'')+'">'+(t.dueAt?fmtTime(t.dueAt):'无截止时间')+'</em></div>').join('')||emptyLine(state.todoError?'待办加载失败':state.todos?'暂无进行中的待办':'正在获取待办…');
+  $('#recent').innerHTML=state.library?.rows.slice(0,3).map(fileRow).join('')||emptyLine(state.library?'还没有归档文件，前往课程资料选择同步范围。':'正在读取本地资料…');
+}
+async function loadRecent(){
+  state.library=await api('/api/library');showHome();
+}
+async function loadHome(force=false){
+  await Promise.allSettled([loadRecent(),loadHomework(),loadTimetable(force),force?loadActive():null,loadMonitor()]);
+}
+function renderFiles(){
+  if(!state.files)return;
+  const rows=state.files.rows.filter(r=>!$('#lib-filter').value||String(r.courseId)===$('#lib-filter').value);
+  $('#lib-rows').innerHTML=rows.map(fileRow).join('')||emptyLine(state.files.total?'未找到匹配的文件':'还没有本地资料。点击「立即归档」开始同步。');
+}
+let request=0;
+async function loadLibrary(init=false){
+  const n=++request;
+  const data=await api('/api/library?q='+encodeURIComponent($('#search').value));
+  if(n!==request)return;
+  state.files=data;
+  if(init){
+    $('#lib-auto').checked=data.auto;$('#lib-root').value=data.root;
+    if(!state.courses.length)await loadCoursesForFilter();
+    $('#lib-choices').innerHTML=state.courses.map(c=>'<label><input type="checkbox" value="'+esc(c.id)+'" '+(data.courses.includes(String(c.id))?'checked':'')+'> '+esc(c.name)+'</label>').join('')||'正在读取课程，请稍后重新进入';
+  }
+  const filter=$('#lib-filter'),selected=filter.value;
+  filter.innerHTML='<option value="">全部课程</option>'+[...new Map([...state.courses.map(c=>[String(c.id),c.shortName]),...data.rows.map(r=>[String(r.courseId),r.course])])].map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v)+'</option>').join('');
+  filter.value=selected;if(filter.selectedIndex<0)filter.selectedIndex=0;
+  const last=data.last;
+  $('#lib-status').textContent='本地 '+data.total+' 份  ·  '+(data.running?data.progress||'正在同步…':last?fmtTime(last.at)+'  新增 '+last.added+'  跳过 '+last.skipped+'  异常 '+last.errors.length:'尚未同步');
+  $('#lib-summary').textContent='归档设置   ·   '+(data.auto?'每小时自动同步':'手动同步')+'   ·   '+(data.courses.length?data.courses.length+' 门指定课程':'当前学期');
+  $('#lib-errors').innerHTML=last?.errors.length?'<details><summary>查看同步异常</summary>'+last.errors.map(e=>'<p>'+esc(e)+'</p>').join('')+'</details>':'';
+  $('#sync').textContent=data.running?'停止同步':'立即归档';
+  renderFiles();
+}
+$('#lib-filter').onchange=renderFiles;
+let searchTimer;
+$('#search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadLibrary(),300)};
+$('#lib-form').onsubmit=async e=>{
+  e.preventDefault();
+  const courses=$('#lib-choices input').length?$('#lib-choices input:checked').map(n=>n.value):state.files.courses;
+  await post('/api/library',{action:'settings',courses,root:$('#lib-root').value,auto:$('#lib-auto').checked});
+  $('#lib-preferences').open=false;await loadLibrary();toast('已保存归档设置');
+};
+$('#sync').onclick=async()=>{
+  if($('#lib-preferences').open&&!state.files?.running)return toast('请先保存归档设置或收起设置面板',true);
+  await post('/api/library',{action:state.files?.running?'cancel':'sync'});await loadLibrary();
+};
+$('#open-folder').onclick=()=>post('/api/library',{action:'open'});
+document.addEventListener('click',e=>{
+  const btn=e.target.closest('button');if(!btn)return;
+  const {file,dir,go}=btn.dataset;
+  if(go)switchTab(go);
+  if(file||dir)post('/api/library',{action:'open',id:file||dir,folder:!!dir});
+});
+window.addEventListener('unhandledrejection',e=>toast(e.reason?.message||'操作失败，请重试',true));
+if(native){
+  $('#choose-root').hidden=$('#startup-row').hidden=false;
+  $('#choose-root').onclick=()=>native.postMessage('folder');
+  $('#startup').onchange=()=>native.postMessage($('#startup').checked?'enable':'disable');
+  $('#btn-notify').textContent='测试桌面通知';
+  native.addEventListener('message',e=>{
+    if(e.data.startsWith('folder:'))$('#lib-root').value=e.data.slice(7);
+    if(e.data.startsWith('startup:'))$('#startup').checked=e.data==='startup:1';
+    if(e.data.startsWith('go:')&&state.session?.loggedIn)switchTab(e.data.slice(3));
+  });
+  native.postMessage('ready');
+}
+connectEvents();
+loadSession();
+let minute=0;
+setInterval(()=>{
+  if(!state.session?.loggedIn)return;
+  if(state.view==='home'){
+    showHome();if(++minute%10===0)loadHome();
+  }
+  if(state.view==='active'&&$('#conn-dot').classList.contains('off'))loadMonitor();
+  if(state.view==='home'&&state.monitor?.running&&state.monitor.lastError)loadMonitor();
+  if(state.view==='homework')document.querySelectorAll('[data-hw-detail]').length&&!document.querySelector('[data-hw-detail]:not([hidden])')&&loadHomework();
+},30000);
+setInterval(()=>{if(state.view==='library'&&state.files?.running)loadLibrary()},1800);

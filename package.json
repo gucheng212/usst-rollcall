@@ -1,8 +1,8 @@
 ﻿{
   "name": "usst-rollcall",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "上理畅课助手 — 上海理工大学「一网畅学」(TronClass) 签到 / 作业 / 课表 客户端，零依赖",
+  "description": "上理畅课助手 — 上海理工大学「一网畅学」(TronClass) 课程、签到、作业与资料归档客户端",
   "type": "module",
   "engines": {
     "node": ">=20"

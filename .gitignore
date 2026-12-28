@@ -1,5 +1,6 @@
 # 运行期数据：会话 Cookie、设置、设备号、缓存、日志（含个人登录态，绝不提交）
 .data/
+课程资料/
 
 # 开发期抓包产物
 .probe/
@@ -24,3 +25,12 @@ dist/
 # 安装包与解包结果（体积大，且与个人无关，但没必要进仓库）
 *.apk
 apk/
+
+# Windows 客户端构建产物和本地依赖
+runtime/
+*.exe
+*.dll
+desktop/Study.ico
+__pycache__/
+.venv/
+.env

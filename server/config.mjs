@@ -40,13 +40,13 @@ export const config = {
 
   /** 本地服务 */
   host: env('HOST', '127.0.0.1'),
-  port: Number(env('PORT', '8619')),
+  port: Number(env('PORT', '8620')),
 
   /** 数据目录（会话、设置、日志） */
   dataDir: env('USST_DATA_DIR', '.data'),
 
   /** 允许调用写接口的来源（本地服务，防同机网页 CSRF） */
-  allowedOrigins: [`http://127.0.0.1:${env('PORT', '8619')}`, `http://localhost:${env('PORT', '8619')}`],
+  allowedOrigins: [`http://127.0.0.1:${env('PORT', '8620')}`, `http://localhost:${env('PORT', '8620')}`],
 
   /** 网络行为 */
   network: {
@@ -64,7 +64,7 @@ export const config = {
 export const APP = {
   name: '上理畅课助手',
   nameEn: 'USST Rollcall',
-  version: '1.3.0',
+  version: '2.0.0',
   school: '上海理工大学',
   official: false,
   repo: 'usst-rollcall',

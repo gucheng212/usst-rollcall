@@ -21,6 +21,7 @@ export class Monitor extends EventEmitter {
     this.timer = null;
     this.running = false;
     this.startedAt = null;
+    this.generation = 0;
     /** 已处理过的签到：id → {状态, 时间} */
     this.handled = new Map();
     /** 最近一次巡检结果 */
@@ -47,6 +48,8 @@ export class Monitor extends EventEmitter {
   /** 启动巡检循环（幂等） */
   async start() {
     if (this.running) return this.status;
+    const settings=await loadSettings();
+    if (!settings.pollEnabled || !session.loggedIn || this.running) return this.status;
     this.running = true;
     this.startedAt = new Date().toISOString();
     this.lastError = null;
@@ -59,6 +62,7 @@ export class Monitor extends EventEmitter {
   stop() {
     if (!this.running) return this.status;
     this.running = false;
+    this.generation++;
     this.startedAt = null;
     this.nextPollAt = null;
     if (this.timer) clearTimeout(this.timer);
@@ -68,25 +72,29 @@ export class Monitor extends EventEmitter {
     return this.status;
   }
 
-  async loop() {
-    if (!this.running) return;
+  async loop(generation=this.generation) {
+    const current=()=>this.running && this.generation===generation;
+    if (!current()) return;
     try {
       await this.tick();
     } catch (error) {
+      if (!current()) return;
       this.lastError = error.message;
       if (error instanceof SessionExpired) {
+        if (session.loggedIn) await session.logout(true);
         log.warn('monitor', '会话失效，巡检暂停');
         this.stop();
         return;
       }
       log.error('monitor', `巡检出错：${error.message}`);
     }
-    if (!this.running) return;
+    if (!current()) return;
     const settings = await loadSettings();
+    if(!current())return;
     const interval = settings.pollIntervalMs;
     this.nextPollAt = new Date(Date.now() + interval).toISOString();
     this.emit('status', this.status);
-    this.timer = setTimeout(() => this.loop(), interval);
+    this.timer = setTimeout(() => this.loop(generation), interval);
     if (this.timer.unref) this.timer.unref();
   }
 
@@ -104,7 +112,7 @@ export class Monitor extends EventEmitter {
     }
     this.busy = true;
     try {
-      await this.tickOnce();
+      await this.tickOnce(this.generation);
     } finally {
       this.busy = false;
       this.pruneHandled();
@@ -120,7 +128,7 @@ export class Monitor extends EventEmitter {
     }
   }
 
-  async tickOnce() {
+  async tickOnce(generation=this.generation) {
     const settings = await loadSettings();
     const tron = session.client();
 
@@ -129,9 +137,11 @@ export class Monitor extends EventEmitter {
     const active = await tron.activeRollcalls({ courseIds });
 
     this.lastPollAt = new Date().toISOString();
+    if (session.tron !== tron || generation!==this.generation) return;
     this.lastActive = active;
-    this.lastError = null;
+    this.lastError = active.warning || null;
     this.emit('active', active);
+    this.emit('status', this.status);
 
     if (!settings.autoAnswer) return;
     if (!withinWindow(settings.detectionWindows, new Date())) {
@@ -147,17 +157,19 @@ export class Monitor extends EventEmitter {
       const prev = this.handled.get(item.id);
       if (prev && prev.state !== 'retryable') continue;
 
-      await this.autoAnswer(item, settings);
+      if (session.tron !== tron || generation!==this.generation) return;
+      await this.autoAnswer(item, settings, generation);
     }
   }
 
-  async autoAnswer(item, settings) {
+  async autoAnswer(item, settings, generation=this.generation) {
     const tron = session.client();
     const deviceId = await session.deviceId();
 
     // 数字签到：等出勤人数涨上来再交，避免答案被前几名"占位"
     if (item.type === 'number' && settings.numberWait?.enabled) {
       const ready = await this.waitForAttendance(item, settings);
+      if (session.tron !== tron || generation!==this.generation) return;
       if (!ready) {
         this.mark(item.id, 'skipped', '等待人数超时，未自动签到');
         return;
@@ -179,6 +191,7 @@ export class Monitor extends EventEmitter {
     }
 
     try {
+      if (!(await loadSettings()).autoAnswer || generation!==this.generation || session.tron !== tron || this.handled.get(item.id)?.state === 'ok') return;
       const result = await tron.answer({
         type: item.type,
         rollcallId: item.id,
@@ -188,6 +201,7 @@ export class Monitor extends EventEmitter {
         qrData: item.type === 'qr' && settings.qrTryPlaceholder ? `probe-${item.id}` : '',
         location: settings.radarLocation,
       });
+      if (session.tron !== tron) return;
       // 平台判定不可作答（已结束/未开始）或接口不存在时，重试也没用，直接记成跳过
       // needsCode = 二维码签到拿不到码，需要人来扫/粘，记成独立状态好让界面弹提示
       const skip = result.routeMissing || result.notAnswerable || result.needsCode;
@@ -210,6 +224,7 @@ export class Monitor extends EventEmitter {
     const tron = session.client();
 
     while (Date.now() < deadline) {
+      if (session.tron !== tron || !(await loadSettings()).autoAnswer) return false;
       try {
         const detail = await tron.rollcallDetail(item.id);
         item.attendanceCount = detail.count;

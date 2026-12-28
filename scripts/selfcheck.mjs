@@ -11,7 +11,7 @@ import { readFile } from 'node:fs/promises';
 import process from 'node:process';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const base = process.env.USST_BASE ?? 'http://127.0.0.1:8619';
+const base = process.env.USST_BASE ?? 'http://127.0.0.1:8620';
 
 const results = [];
 let failed = 0;
@@ -132,12 +132,19 @@ await check('/api/device', async () => {
 });
 
 /* 4. 测试套件 */
-await check('单元测试（59 项）', async () => {
-  const files = ['test/endpoints.test.mjs', 'test/httpx.test.mjs', 'test/util.test.mjs', 'test/ui.test.mjs', 'test/monitor.test.mjs'];
+await check('单元测试文件齐全', async () => {
+  const files = [
+    'test/endpoints.test.mjs',
+    'test/httpx.test.mjs',
+    'test/util.test.mjs',
+    'test/ui.test.mjs',
+    'test/monitor.test.mjs',
+    'test/logs.test.mjs',
+  ];
   for (const f of files) {
     await readFile(join(here, '..', f), 'utf8'); // 只确认文件在位；实际跑用 npm test
   }
-  return '测试文件齐全，运行 node scripts\\test-all.mjs 执行';
+  return `${files.length} 个测试文件齐全，运行 node scripts\\test-all.mjs 执行`;
 });
 
 /* ------------------------------------------------------------ 输出 */

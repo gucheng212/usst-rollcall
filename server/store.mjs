@@ -39,6 +39,7 @@ const DEFAULTS_SETTINGS = () => ({
   qrTryPlaceholder: false,
   /** 命中签到后在页面上弹提示 */
   notify: true,
+  pollEnabled: true, homeworkNotify: true, classNotify: true,
   /** 记录保留天数 */
   historyDays: 60,
 });
@@ -60,13 +61,17 @@ async function readJson(file, fallback) {
 
 async function writeJson(file, value) {
   await ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
   await fs.rename(tmp, file);
 }
 
 const sessionFile = () => path.join(dir, 'session.json');
-const settingsFile = () => path.join(dir, 'settings.json');
+let account = 'guest';
+export function selectAccount(key) { account = key; }
+const settingsFile = () => path.join(dir, account, 'settings.json');
+export const accountFile = (key, file) => path.join(dir, key, file);
+export {readJson,writeJson};
 const deviceFile = () => path.join(dir, 'device.json');
 
 /* ---------------------------------------------------------------- 会话 */
@@ -109,6 +114,7 @@ export async function loadSettings() {
 }
 
 export async function saveSettings(patch) {
+  const target = settingsFile();
   const current = await loadSettings();
   const merged = {
     ...current,
@@ -118,7 +124,7 @@ export async function saveSettings(patch) {
   };
   // 轮询间隔兜底，防止用户填 0 把服务打爆
   merged.pollIntervalMs = Math.min(120000, Math.max(5000, Number(merged.pollIntervalMs) || 20000));
-  await writeJson(settingsFile(), merged);
+  await writeJson(target, merged);
   return merged;
 }
 
@@ -136,7 +142,7 @@ export async function getDeviceId() {
 
 /* ---------------------------------------------------------------- 缓存 */
 
-const cachePath = (name) => path.join(cacheDir, `${name}.json`);
+const cachePath = (name) => !/^[a-z0-9_-]+$/i.test(name) ? (()=>{throw Error("无效缓存名称")})() : path.join(cacheDir, `${name}.json`);
 
 export async function readCache(name) {
   return readJson(cachePath(name), null);

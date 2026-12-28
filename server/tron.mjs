@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { config } from './config.mjs';
 import { log } from './logger.mjs';
 import { HttpClient, CookieJar, HttpError } from './httpx.mjs';
@@ -41,6 +42,8 @@ export class TronClient {
     // 官方安卓 App 的每个请求都带 `x-session-id`，值来自 GET /api/captcha-code 的响应头。
     // 这是 App 与网页端唯一的行为差异，某些接口（作答）可能依赖它，所以照抄。
     this.appSessionId = null;
+    this.cacheKey = randomUUID();
+    this.pending = new Map();
   }
 
   /** 取（并缓存）App 用的 x-session-id。失败不影响主流程。 */
@@ -75,7 +78,8 @@ export class TronClient {
     const contentType = res.headers.get('content-type') ?? '';
     const looksJson = contentType.includes('json') || /^\s*[[{]/.test(res.text);
 
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401) throw new SessionExpired();
+    if (res.status === 403) {
       // 403 有两种：真没权限（带回 JSON message）和会话失效被重定向到登录页
       if (looksJson) {
         throw new HttpError(upstreamMessage(safeJson(res.text), res.status), {
@@ -130,6 +134,7 @@ export class TronClient {
       id: s.id,
       name: s.name,
       active: Boolean(s.is_active),
+      startDate: s.start_date || s.start_time || null,
       academicYearId: s.academic_year_id,
     }));
   }
@@ -137,9 +142,17 @@ export class TronClient {
   /* ------------------------------------------------------------ 课程 */
 
   /** 课程列表（带 5 分钟缓存）。 */
-  async courses({ force = false } = {}) {
+  // 首页、后台提醒和手动切页可能同时读取同一份数据。
+  once(key,load) {
+    if (!this.pending.has(key)) this.pending.set(key,load().finally(()=>this.pending.delete(key)));
+    return this.pending.get(key);
+  }
+  courses(options={}) {
+    return this.once('courses',()=>this.fetchCourses(options));
+  }
+  async fetchCourses({ force = false } = {}) {
     if (!force) {
-      const cached = await readCache('courses');
+      const cached = await readCache(this.cacheKey + '_courses');
       if (cached && Date.now() - Date.parse(cached.savedAt) < 5 * 60 * 1000) return cached.data;
     }
     let lastError;
@@ -149,7 +162,7 @@ export class TronClient {
         const list = data.courses ?? data.data ?? [];
         if (Array.isArray(list)) {
           const courses = list.map((c) => this.normalizeCourse(c));
-          await writeCache('courses', courses);
+          await writeCache(this.cacheKey + '_courses', courses);
           return courses;
         }
       } catch (error) {
@@ -205,17 +218,21 @@ export class TronClient {
    * 默认只取「当前活跃学期」的课程 —— 账号里还留着往届课程，
    * 全取会把课表塞满已经上完的课。
    */
-  async timetable({ force = false, semesterId = null } = {}) {
+  timetable(options={}) {
+    return this.once('table:'+String(options.semesterId),()=>this.fetchTimetable(options));
+  }
+  async fetchTimetable({ force = false, semesterId = null } = {}) {
     if (!force) {
-      const cached = await readCache('timetable');
+      const cached = await readCache(this.cacheKey + '_timetable');
       if (cached && Date.now() - Date.parse(cached.savedAt) < 30 * 60 * 1000) return cached.data;
     }
 
     const courses = await this.courses();
-    const semesters = await this.semesters().catch(() => []);
+    const semesters = await this.semesters();
     const activeId = semesterId ?? semesters.find((s) => s.active)?.id ?? null;
     const scoped = activeId ? courses.filter((c) => c.semesterId === activeId) : courses;
-    const picked = scoped.length ? scoped : courses;
+    const picked = scoped;
+    const failed = [];
 
     const cells = [];
     for (const course of picked) {
@@ -233,6 +250,7 @@ export class TronClient {
         }
       } catch (error) {
         if (error instanceof SessionExpired) throw error;
+        failed.push(course.shortName);
         log.warn('tron', `课程 ${course.id} 课表获取失败：${error.message}`);
       }
     }
@@ -240,10 +258,10 @@ export class TronClient {
     const result = {
       cells: dedupeCells(cells),
       semester: semesters.find((s) => s.id === (activeId ?? picked[0]?.semesterId)) ?? null,
-      courseCount: picked.length,
+      courseCount: picked.length, failed,
       fetchedAt: new Date().toISOString(),
     };
-    await writeCache('timetable', result);
+    if (!failed.length) await writeCache(this.cacheKey + '_timetable', result);
     return result;
   }
 
@@ -288,12 +306,13 @@ export class TronClient {
   /** 全部课程的签到记录（并发由全局节流串行化，带 2 分钟缓存）。 */
   async rollcallHistory({ studentId, force = false, maxCourses = 60 } = {}) {
     if (!force) {
-      const cached = await readCache('rollcalls');
+      const cached = await readCache(this.cacheKey + '_rollcalls');
       if (cached && Date.now() - Date.parse(cached.savedAt) < 2 * 60 * 1000) return cached.data;
     }
     const courses = await this.courses();
     const out = [];
     let done = 0;
+    const failed = [];
     for (const course of courses.slice(0, maxCourses)) {
       try {
         const rows = await this.courseRollcalls(course.id, studentId);
@@ -302,14 +321,15 @@ export class TronClient {
         }
       } catch (error) {
         if (error instanceof SessionExpired) throw error;
+        failed.push(course.shortName);
         log.warn('tron', `课程 ${course.id} 签到记录获取失败：${error.message}`);
       }
       done += 1;
       if (done % 10 === 0) log.debug('tron', `签到记录进度 ${done}/${courses.length}`);
     }
     out.sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0));
-    const result = { items: out, fetchedAt: new Date().toISOString() };
-    await writeCache('rollcalls', result);
+    const result = { items: out, failed, fetchedAt: new Date().toISOString() };
+    if (!failed.length) await writeCache(this.cacheKey + '_rollcalls', result);
     return result;
   }
 
@@ -335,12 +355,14 @@ export class TronClient {
         : Promise.resolve({ rollcalls: [] }),
     ]);
 
-    if (radar.status === 'fulfilled') for (const raw of radar.value.rollcalls ?? []) push(raw, 'radar');
+    if (radar.status === 'fulfilled' && Array.isArray(radar.value?.rollcalls)) for (const raw of radar.value.rollcalls) push(raw, 'radar');
     else if (radar.reason instanceof SessionExpired) throw radar.reason;
 
-    if (tt.status === 'fulfilled') for (const raw of tt.value.rollcalls ?? []) push(raw, 'timetable');
+    if (tt.status === 'fulfilled' && Array.isArray(tt.value?.rollcalls)) for (const raw of tt.value.rollcalls) push(raw, 'timetable');
     else if (tt.reason instanceof SessionExpired) throw tt.reason;
 
+    const failed = [radar, ...(courseIds.length ? [tt] : [])].filter(r => r.status === 'rejected' || !Array.isArray(r.value?.rollcalls));
+    if (failed.length === (courseIds.length ? 2 : 1)) throw new Error('签到数据暂时不可用，请检查网络或稍后重试');
     const items = [...found.values()].filter((i) => !i.isExpired);
     // 数字签到要额外取签到码与出勤人数
     for (const item of items) {
@@ -361,6 +383,7 @@ export class TronClient {
       }
     }
     items.sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0));
+    if (failed.length) items.warning = "部分签到来源不可用，结果可能不完整";
     return items;
   }
 
@@ -516,7 +539,8 @@ export class TronClient {
 
   /* ------------------------------------------------------------ 作业 */
 
-  async todos() {
+  todos(){ return this.once('todos',()=>this.fetchTodos()); }
+  async fetchTodos() {
     const data = await this.api('/api/todos');
     return (data.todo_list ?? []).map((t) => ({
       id: t.id,

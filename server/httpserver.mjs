@@ -21,9 +21,16 @@ export async function jsonBody(req, limit = 1024 * 1024) {
   }
 }
 
+/** 把任意值收敛成合法的 HTTP 状态码，避免 writeHead 抛 ERR_HTTP_INVALID_STATUS_CODE */
+export function safeStatus(status, fallback = 500) {
+  const n = Number(status);
+  return Number.isInteger(n) && n >= 100 && n <= 599 ? n : fallback;
+}
+
 export function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
+  res.writeHead(safeStatus(status), {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
@@ -32,7 +39,8 @@ export function sendJson(res, status, payload) {
 }
 
 export function sendText(res, status, text) {
-  res.writeHead(status, {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(safeStatus(status), {
     'content-type': 'text/plain; charset=utf-8',
     'cache-control': 'no-store',
   });

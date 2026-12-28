@@ -2,9 +2,10 @@ import http from 'node:http';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { campus } from './campus.mjs';
 import { config, APP } from './config.mjs';
 import { log, recentLogs, clearLogFile, readLogFile } from './logger.mjs';
-import { session } from './session.mjs';
+import { session, changes } from './session.mjs';
 import { monitor } from './monitor.mjs';
 import { SessionExpired } from './tron.mjs';
 import { clearCache, getDeviceId, loadSettings, saveSettings, settingsDefaults } from './store.mjs';
@@ -33,6 +34,7 @@ monitor.on('handled', (payload) => broadcast('handled', payload));
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
 
+campus(route,broadcast);
 route('GET', '/api/health', async () => ({
   app: APP,
   time: new Date().toISOString(),
@@ -63,6 +65,7 @@ route('POST', '/api/login', async (req) => {
   if (!username || !password) throw new HttpError('请输入学号与密码', { status: 400 });
   const result = await session.login({ username, password, captcha });
   if (result.ok) {
+    changes.emit('login');
     broadcast('session', session.snapshot());
     // 登录后顺手把巡检拉起来（是否自动作答由设置决定）
     monitor.start().catch(() => {});
@@ -77,9 +80,7 @@ route('POST', '/api/login', async (req) => {
 });
 
 route('POST', '/api/logout', async () => {
-  monitor.stop();
   await session.logout();
-  broadcast('session', session.snapshot());
   return { ok: true };
 });
 
@@ -123,17 +124,18 @@ route('GET', '/api/rollcalls', async (req) =>
       items = items.filter((i) => (i.time ? Date.parse(i.time) >= since : false));
     }
 
-    const count = (state) => data.items.filter((i) => i.attendance === state).length;
+    const known = items.filter(i=>['signed','leave','absent'].includes(i.attendance)).length;
+    const count = (state) => items.filter((i) => i.attendance === state).length;
     const summary = {
-      total: data.items.length,
+      total: items.length,
       signed: count('signed'),
       leave: count('leave'),
       absent: count('absent'),
       unknown: count('unknown'),
-      rate: data.items.length ? Math.round((count('signed') / data.items.length) * 1000) / 10 : 0,
-      byType: countBy(data.items, (i) => i.typeLabel),
+      rate: known ? Math.round((count('signed')+count('leave')) / known * 1000) / 10 : null,
+      byType: countBy(items, (i) => i.typeLabel),
     };
-    return { items, summary, fetchedAt: data.fetchedAt };
+    return { items, summary, failed:data.failed, fetchedAt: data.fetchedAt };
   }),
 );
 
@@ -141,7 +143,7 @@ route('GET', '/api/active', async () =>
   session.withSession(async (tron) => {
     const courses = await tron.courses();
     const items = await tron.activeRollcalls({ courseIds: courses.map((c) => c.id) });
-    return { items, at: new Date().toISOString() };
+    return { items, warning:items.warning, at: new Date().toISOString() };
   }),
 );
 
@@ -171,12 +173,12 @@ route('POST', '/api/answer', async (req) => {
 
 route('GET', '/api/todos', async () =>
   session.withSession(async (tron) => {
-    const list = await tron.todos();
+    const list = (await tron.todos()).sort((a,b)=>(Date.parse(a.dueAt)||Infinity)-(Date.parse(b.dueAt)||Infinity));
     const now = Date.now();
     const withState = list.map((t) => ({
       ...t,
       overdue: t.dueAt ? Date.parse(t.dueAt) < now : false,
-      dueInHours: t.dueAt ? Math.round((Date.parse(t.dueAt) - now) / 3600000) : null,
+      dueInHours: t.dueAt ? Math.ceil((Date.parse(t.dueAt) - now) / 3600000) : null,
     }));
     return {
       items: withState,
@@ -192,7 +194,7 @@ route('GET', '/api/homework', async (req) => {
   return session.withSession(async (tron) => {
     const detail = await tron.homeworkDetail(id);
     const profile = session.profile ?? (await tron.profile());
-    const submissions = await tron.submissions(id, profile.id).catch(() => []);
+    const submissions = await tron.submissions(id, profile.id).catch(() => null);
     return { ...detail, submissions };
   });
 });
@@ -206,6 +208,8 @@ route('POST', '/api/settings', async (req) => {
   const body = await jsonBody(req);
   const settings = await saveSettings(body ?? {});
   log.info('app', '设置已更新');
+  if (!settings.pollEnabled) monitor.stop();
+  else if (session.loggedIn) await monitor.start();
   broadcast('settings', settings);
   return { ok: true, settings };
 });
@@ -221,16 +225,25 @@ route('POST', '/api/monitor', async (req) => {
   }
   if (body.action === 'stop') return monitor.stop();
   if (body.action === 'poll') {
-    await monitor.tick();
+    try {
+      await monitor.tick();
+    } catch (e) {
+      monitor.lastError=e.message;
+      monitor.emit('status',monitor.status);
+      throw e;
+    }
     return monitor.status;
   }
   throw new HttpError('未知操作', { status: 400 });
 });
 
-route('GET', '/api/logs', async (req) => ({
-  items: recentLogs(Number(req.query.get('limit') ?? 200)),
-  file: await readLogFile(200).catch(() => ''),
-}));
+route('GET', '/api/logs', async (req) => {
+  const raw = Number(req.query.get('limit') ?? 200);
+  const limit = Number.isFinite(raw) ? Math.min(1000, Math.max(1, Math.trunc(raw))) : 200;
+  const file = readLogFile(limit);
+  // 优先用磁盘日志：它包含本次启动之前的历史；落盘失败时才退回内存
+  return { items: file.length > 0 ? file : recentLogs(limit), file };
+});
 
 route('POST', '/api/logs/clear', async () => {
   await clearLogFile();
@@ -260,7 +273,7 @@ const MIME = {
 async function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   const file = path.resolve(webRoot, rel);
-  if (!file.startsWith(webRoot)) {
+  if (!file.startsWith(webRoot + path.sep)) {
     sendText(res, 403, '禁止访问');
     return;
   }
@@ -306,8 +319,13 @@ function handleSse(req, res, url) {
 
 export function createServer() {
   return http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    const pathname = decodeURIComponent(url.pathname);
+    let pathname, url;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+      pathname = decodeURIComponent(url.pathname);
+    } catch { return sendText(res,400,'无效地址'); }
+    if (config.host === '127.0.0.1' && !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '')) return sendText(res,403,'仅限本机');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.usst.edu.cn; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
 
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('referrer-policy', 'no-referrer');
@@ -320,7 +338,7 @@ export function createServer() {
     // 仅允许本机来源调用写接口，避免被同机其它网页 CSRF
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const origin = req.headers.origin;
-      if (origin && !config.allowedOrigins.some((o) => origin.startsWith(o))) {
+      if (origin && !config.allowedOrigins.includes(origin)) {
         sendText(res, 403, '来源不被允许');
         return;
       }
@@ -349,7 +367,8 @@ export function createServer() {
         return;
       }
       if (error instanceof HttpError) {
-        sendJson(res, error.status ?? 400, {
+        // status 为 0 表示请求压根没发出去/超时，用 502 更贴近事实
+        sendJson(res, error.status === 0 ? 502 : (error.status ?? 400), {
           error: 'request_failed',
           message: error.message,
           detail: error.body ?? null,

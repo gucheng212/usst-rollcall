@@ -79,6 +79,7 @@ export function readLogFile(limit = 300) {
 }
 
 export function clearLogFile() {
+  memory.length = 0; // 内存里那份也要清，否则「清空日志」后日志页会从内存里把旧记录翻出来
   try {
     ensureDir();
     writeFileSync(join(config.dataDir, 'app.log'), '', 'utf8');
